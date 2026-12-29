@@ -1,0 +1,17 @@
+{
+  "name": "@nexus/controller",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "vitest run --root ../.. apps/controller"
+  },
+  "dependencies": {
+    "@nexus/contracts": "0.0.0",
+    "dockerode": "5.0.1"
+  },
+  "devDependencies": {
+    "@types/dockerode": "4.0.2"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "@nexus/dev-platform",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "vitest run --root ../.. apps/dev-platform"
+  },
+  "dependencies": {
+    "@nexus/contracts": "0.0.0",
+    "@nexus/core": "0.0.0"
+  }
+}

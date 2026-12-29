@@ -1,0 +1,88 @@
+# The development system. Start and stop it with ./dev up and ./dev down, which prepare the keys and the images.
+name: nexus-dev
+
+x-service: &service
+  image: nexus-toolbox
+  pull_policy: never
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges]
+  mem_limit: 192m
+  pids_limit: 100
+  logging:
+    driver: json-file
+    options: { max-size: 5m, max-file: "2" }
+  # The public key changes with every new key file, so all services then start again together.
+  labels: &labels { app: nexus-ctf, nexus.keys: "${GATE_PUBLIC_KEY-}" }
+
+services:
+  # Root, because it needs the Docker socket, which gives full control of the computer anyway.
+  controller:
+    <<: *service
+    command: [node, apps/controller/src/server.ts]
+    environment:
+      CONTROLLER_HOST: 0.0.0.0
+      CONTROLLER_TOKEN_FILE: /run/keys/token
+      SOCKETS_DIR: /sockets
+    networks: [control]
+    volumes:
+      - { type: bind, source: /var/run/docker.sock, target: /var/run/docker.sock }
+      - { type: volume, source: nexus-sockets, target: /sockets }
+      - { type: volume, source: nexus-dev-secrets, target: /run/keys, read_only: true, volume: { subpath: controller } }
+
+  gateway:
+    <<: *service
+    user: node
+    command: [node, apps/gateway/src/server.ts]
+    environment:
+      GATE_HOST: 0.0.0.0
+      GATE_PORT: "7002"
+      GATE_INSECURE_DEV: "1"
+      GATE_PUBLIC_KEY: ${GATE_PUBLIC_KEY-}
+      PLATFORM_URL: http://localhost:${PAGE_PORT:-3000}
+      SOCKETS_DIR: /sockets
+    networks: [gateway]
+    ports: ["127.0.0.1:${GATEWAY_PORT:-8089}:7002"]
+    volumes:
+      - { type: volume, source: nexus-sockets, target: /sockets, read_only: true }
+    healthcheck: &health
+      test: [CMD, node, tools/healthy.ts, "http://127.0.0.1:7002/__gate/ready"]
+      interval: 60s
+      timeout: 10s
+      start_period: 30s
+      start_interval: 1s
+
+  page:
+    <<: *service
+    user: node
+    command: [node, apps/dev-platform/src/server.ts]
+    environment:
+      CONTROLLER_URL: http://controller:7001
+      # Not the page's host name: cookies ignore ports, so the two would share them.
+      GATEWAY_URL: http://127.0.0.1:${GATEWAY_PORT:-8089}
+      KEYS_FILE: /run/keys/keys.json
+      PAGE_HOST: 0.0.0.0
+      PAGE_PORT: "3000"
+      PAGE_URL: http://localhost:${PAGE_PORT:-3000}
+    networks: [control, page]
+    ports: ["127.0.0.1:${PAGE_PORT:-3000}:3000"]
+    volumes:
+      - { type: volume, source: nexus-dev-secrets, target: /run/keys, read_only: true, volume: { subpath: page } }
+    healthcheck:
+      <<: *health
+      # Healthy only when the controller and Docker answer too.
+      test: [CMD, node, tools/healthy.ts, "http://127.0.0.1:3000/health"]
+
+networks:
+  control: { internal: true, labels: { app: nexus-ctf } }
+  # One each, so that the gateway shares no network with the page or the controller. The controller is then out of its
+  # reach. Ports published on this computer are not: Docker lets every container connect to them, the page's included.
+  gateway: { labels: { app: nexus-ctf } }
+  page: { labels: { app: nexus-ctf } }
+
+volumes:
+  # Shared with the copies, which the controller creates outside Compose, so the name must stay as it is.
+  nexus-sockets: { name: nexus-sockets, external: true }
+  # Filled by ./dev up and removed by ./dev down.
+  nexus-dev-secrets: { name: nexus-dev-secrets, external: true }

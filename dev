@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Everything runs in the nexus-toolbox container.
+#   ./dev up                    start the whole system and print its address
+#   ./dev down                  stop it, and remove its two copies with their data
+#   ./dev <command> [args...]   run a command, for example ./dev npm test
+#   ./dev lock                  update package-lock.json
+# Ports for ./dev up: PAGE_PORT (3000) and GATEWAY_PORT (8089).
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+# Git Bash would otherwise change paths such as /sockets into Windows paths.
+export MSYS_NO_PATHCONV=1
+
+if [ $# -eq 0 ]; then
+  echo "usage: ./dev up | ./dev down | ./dev <command> [args...] | ./dev lock" >&2
+  exit 2
+fi
+
+find_docker() {
+  for docker in docker "/mnt/c/Program Files/Docker/Docker/resources/bin/docker.exe"; do
+    "$docker" version >/dev/null 2>&1 && return
+  done
+  return 1
+}
+# WSL sometimes loses its link to Docker for a moment.
+if ! find_docker && ! { sleep 2; find_docker; } && ! { sleep 5; find_docker; }; then
+  echo "Docker does not answer. Is Docker Desktop running?" >&2
+  echo "If it is, and this is WSL, try again or run the same command from Git Bash." >&2
+  exit 1
+fi
+
+build() {
+  # Without provenance, which holds the time, the same files always give the same image.
+  "$docker" build --quiet --provenance=false -f tools/toolbox/Dockerfile "$@" . >/dev/null
+}
+
+volume_exists() {
+  "$docker" volume inspect "$1" >/dev/null 2>&1
+}
+
+# Never use or remove a volume of another project that happens to have the same name.
+require_own_volume() {
+  local app
+  app=$("$docker" volume inspect --format '{{.Labels.app}}' "$1" | tr -d '\r')
+  if [ "$app" != nexus-ctf ]; then
+    echo "The Docker volume $1 belongs to something else: it has no label app=nexus-ctf." >&2
+    echo "Nothing was changed. Rename or remove that volume first." >&2
+    exit 1
+  fi
+}
+
+make_volume() {
+  volume_exists "$1" || "$docker" volume create --label app=nexus-ctf "$1" >/dev/null
+  require_own_volume "$1"
+}
+
+remove_volume() {
+  if volume_exists "$1"; then
+    require_own_volume "$1"
+    "$docker" volume rm "$1" >/dev/null
+  fi
+}
+
+# Only for the owner. Windows cannot set this on files inside WSL, so there Ubuntu does it.
+make_private() {
+  case "$PWD" in
+    //wsl.localhost/* | //wsl\$/*)
+      local rest=${PWD#//*/}
+      wsl.exe -d "${rest%%/*}" -e chmod "$1" "/${rest#*/}/$2"
+      ;;
+    *) chmod "$1" "$2" ;;
+  esac
+}
+
+run=(run --rm --init --label app=nexus-ctf --name "nexus-toolbox-$$-$RANDOM")
+
+if [ "$1" = lock ]; then
+  build --target manifests -t nexus-toolbox:lock
+  new=$(mktemp)
+  trap 'rm -f "$new"' EXIT
+  # The container is thrown away, so the lock file comes back through stdout.
+  "$docker" "${run[@]}" nexus-toolbox:lock sh -c \
+    'npm install --package-lock-only --ignore-scripts --no-audit --no-fund >&2 && cat package-lock.json' >"$new"
+  cat "$new" >package-lock.json
+  exit 0
+fi
+
+build -t nexus-toolbox
+make_volume nexus-sockets
+run+=(-v /var/run/docker.sock:/var/run/docker.sock -v nexus-sockets:/sockets)
+
+if [ "$1" = up ]; then
+  make_volume nexus-dev-secrets
+  keys=.dev-secrets/keys.json
+  if [ ! -s "$keys" ]; then
+    mkdir -p .dev-secrets
+    make_private 700 .dev-secrets
+    # Without a log driver, because Docker would write the keys into a log file.
+    "$docker" run --rm --log-driver none --label app=nexus-ctf nexus-toolbox node tools/stack.ts keys >"$keys.new"
+    make_private 600 "$keys.new"
+    mv "$keys.new" "$keys"
+  fi
+  run+=(-i -v nexus-dev-secrets:/secrets -e "PAGE_PORT=${PAGE_PORT:-3000}" -e "GATEWAY_PORT=${GATEWAY_PORT:-8089}")
+  status=0
+  "$docker" "${run[@]}" nexus-toolbox node tools/stack.ts up <"$keys" || status=$?
+  if [ "$status" -ne 0 ]; then
+    # Docker refuses this while services use it, so a game that is still running keeps its keys.
+    remove_volume nexus-dev-secrets 2>/dev/null || true
+  fi
+  exit "$status"
+fi
+
+if [ "$1" = down ]; then
+  if volume_exists nexus-dev-secrets; then require_own_volume nexus-dev-secrets; fi
+  "$docker" "${run[@]}" nexus-toolbox node tools/stack.ts down
+  remove_volume nexus-dev-secrets
+  exit 0
+fi
+
+if [ -t 0 ] && [ -t 1 ]; then
+  run+=(-it)
+fi
+exec "$docker" "${run[@]}" nexus-toolbox "$@"

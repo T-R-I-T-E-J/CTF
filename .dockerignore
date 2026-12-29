@@ -1,0 +1,7 @@
+**/node_modules
+.git
+.superpowers
+.dev-secrets
+docs/viewer.html
+**/__pycache__
+**/.pytest_cache
