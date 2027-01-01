@@ -4,17 +4,18 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { CopyManager } from '../src/copies.ts';
 import { CopyDocker } from '../src/docker.ts';
-import { makeSettings } from './fixtures.ts';
+import { makeSettings, TOKEN } from './fixtures.ts';
 
 it('starts at most 4 copies at once', async () => {
   const docker = new CopyDocker();
   vi.spyOn(docker, 'find').mockResolvedValue({ container: undefined, volume: undefined });
-  vi.spyOn(docker, 'requireImage').mockResolvedValue();
+  vi.spyOn(docker, 'list').mockResolvedValue([]);
+  vi.spyOn(docker, 'requireImage').mockResolvedValue('nexus-target:dev');
   vi.spyOn(docker, 'claimUsers').mockResolvedValue(2_000_000_000);
   vi.spyOn(docker, 'releaseUsers').mockResolvedValue();
   vi.spyOn(docker, 'createVolume').mockResolvedValue();
   vi.spyOn(docker, 'createContainer').mockImplementation(async (copyId, _image, settings, users) => ({
-    id: copyId, copyId, settings, users, running: false, asleep: false,
+    id: copyId, copyId, settings, users, running: false, asleep: false, startedAt: undefined,
   }));
   vi.spyOn(docker, 'isRunning').mockResolvedValue(false);
   vi.spyOn(docker, 'kill').mockResolvedValue();
@@ -23,7 +24,7 @@ it('starts at most 4 copies at once', async () => {
 
   const socketsDir = await mkdtemp(join(tmpdir(), 'nexus-'));
   try {
-    const manager = new CopyManager({ socketsDir, docker });
+    const manager = new CopyManager({ token: TOKEN, socketsDir, docker });
     const all = Promise.all(Array.from({ length: 6 }, () => manager.ensure(makeSettings())));
     await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(4));
     await new Promise((resolve) => setTimeout(resolve, 50));

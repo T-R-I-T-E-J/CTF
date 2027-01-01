@@ -1,5 +1,7 @@
 // THROWAWAY: replaced by apps/platform in Phase 1
-import { type CopySettings, type CopyState, type CopyStatus, copyStatusSchema } from '@nexus/contracts';
+import {
+  type CopySettings, type CopyState, type CopyStatus, copyStatusSchema, type EventAccess, labHealthSchema,
+} from '@nexus/contracts';
 import type { DevEvent, Team } from './event.ts';
 
 /** Starting and resetting answer when the work is done, perhaps after waiting for other starts. */
@@ -40,9 +42,15 @@ export class ControllerClient {
     return copyStatusSchema.array().parse(await this.#call('GET', '/copies', READ_TIMEOUT_MS));
   }
 
-  /** Fails when the controller or Docker does not answer. */
+  /** Opens or closes the event. */
+  async setAccess(eventId: string, access: EventAccess): Promise<void> {
+    await this.#call('PUT', `/events/${eventId}/access`, READ_TIMEOUT_MS, access);
+  }
+
+  /** Fails when the controller, Docker or the gateway does not answer. */
   async check(): Promise<void> {
-    await this.#call('GET', '/health', READ_TIMEOUT_MS);
+    const { status } = labHealthSchema.parse(await this.#call('GET', '/health', READ_TIMEOUT_MS));
+    if (status !== 'ok') throw new ControllerError('lab_degraded');
   }
 
   async #change(method: string, path: string, settings: CopySettings): Promise<CopyState> {
@@ -56,6 +64,7 @@ export class ControllerClient {
       signal: AbortSignal.timeout(timeoutMs),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
+    if (response.status === 204) return undefined;
     const answer = (await response.json()) as { error?: unknown };
     if (response.ok) return answer;
     const { error } = answer;
@@ -63,7 +72,7 @@ export class ControllerClient {
   }
 }
 
-export type Controller = Pick<ControllerClient, 'ensure' | 'reset' | 'list' | 'check'>;
+export type Controller = Pick<ControllerClient, 'ensure' | 'reset' | 'list' | 'check' | 'setAccess'>;
 
 /** Decides when the controller is asked. A result other than 'ready' means that the copy cannot be used. */
 export class TeamCopies {

@@ -71,7 +71,9 @@ make_private() {
   esac
 }
 
-run=(run --rm --init --label app=nexus-ctf --name "nexus-toolbox-$$-$RANDOM")
+# For the record of `npm run measure`. Empty where git cannot tell.
+commit=${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || true)}
+run=(run --rm --init --label app=nexus-ctf --name "nexus-toolbox-$$-$RANDOM" -e "COMMIT=$commit")
 
 if [ "$1" = lock ]; then
   build --target manifests -t nexus-toolbox:lock
@@ -88,8 +90,16 @@ build -t nexus-toolbox
 make_volume nexus-sockets
 run+=(-v /var/run/docker.sock:/var/run/docker.sock -v nexus-sockets:/sockets)
 
+if [ "$1" = up ] || [ "$1" = down ]; then
+  # Both before anything is changed.
+  for volume in nexus-dev-secrets nexus-gate-control; do
+    if volume_exists "$volume"; then require_own_volume "$volume"; fi
+  done
+fi
+
 if [ "$1" = up ]; then
   make_volume nexus-dev-secrets
+  make_volume nexus-gate-control
   keys=.dev-secrets/keys.json
   if [ ! -s "$keys" ]; then
     mkdir -p .dev-secrets
@@ -99,20 +109,22 @@ if [ "$1" = up ]; then
     make_private 600 "$keys.new"
     mv "$keys.new" "$keys"
   fi
-  run+=(-i -v nexus-dev-secrets:/secrets -e "PAGE_PORT=${PAGE_PORT:-3000}" -e "GATEWAY_PORT=${GATEWAY_PORT:-8089}")
+  run+=(-i -v nexus-dev-secrets:/secrets -v nexus-gate-control:/control)
+  run+=(-e "PAGE_PORT=${PAGE_PORT:-3000}" -e "GATEWAY_PORT=${GATEWAY_PORT:-8089}")
   status=0
   "$docker" "${run[@]}" nexus-toolbox node tools/stack.ts up <"$keys" || status=$?
   if [ "$status" -ne 0 ]; then
-    # Docker refuses this while services use it, so a game that is still running keeps its keys.
+    # Docker refuses this while services use it, so a game that is still running keeps its keys and its socket.
     remove_volume nexus-dev-secrets 2>/dev/null || true
+    remove_volume nexus-gate-control 2>/dev/null || true
   fi
   exit "$status"
 fi
 
 if [ "$1" = down ]; then
-  if volume_exists nexus-dev-secrets; then require_own_volume nexus-dev-secrets; fi
   "$docker" "${run[@]}" nexus-toolbox node tools/stack.ts down
   remove_volume nexus-dev-secrets
+  remove_volume nexus-gate-control
   exit 0
 fi
 

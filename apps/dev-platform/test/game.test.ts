@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { copySettingsSchema } from '@nexus/contracts';
 import { CHALLENGES, makeEvent } from '../src/event.ts';
@@ -8,6 +9,15 @@ import { event, falcon, keys, otter } from './fixtures.ts';
 describe('event', () => {
   it('gives the three challenges their agreed points', () =>
     expect(CHALLENGES.map(({ code, points }) => [code, points])).toEqual([['C02', 100], ['C05', 200], ['C09', 350]]));
+
+  it('names and rates the challenges as the Nexus manifest does', () => {
+    const manifest = readFileSync(new URL('../../../targets/nexus/manifest.yaml', import.meta.url), 'utf8');
+    for (const { code, title, rating } of CHALLENGES) {
+      const { finding, knowledge, steps, obstacles, tooling } = rating;
+      const scores = `finding: ${finding}, knowledge: ${knowledge}, steps: ${steps}, obstacles: ${obstacles}, tooling: ${tooling}`;
+      expect(manifest).toMatch(new RegExp(`code: ${code}\\s+title: ${title}\\s+category: .*\\s+rating: \\{ ${scores} \\}`));
+    }
+  });
 
   it('gives each team its own valid settings, the same every time', () => {
     const [a, b] = event.teams.map((team) => copySettingsSchema.parse(event.settingsFor(team)));

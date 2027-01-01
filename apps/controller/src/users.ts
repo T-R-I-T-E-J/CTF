@@ -3,11 +3,22 @@
  * numbers, one could use up the other's share. So each copy gets a block of its own, for users and groups alike.
  *
  * The range is far above people, services, "nobody" (65534) and the usual sub-user ranges, and below 2^31, which is the
- * highest number that Docker accepts. The start-up program of a copy checks the same range.
+ * highest number that Docker accepts. targets/nexus/init.py checks the same range.
  */
 export const FIRST_USER = 2_000_000_000;
 export const BLOCK_SIZE = 16;
 export const BLOCKS = 4_096;
+/** The place in a copy's block for the browser that reads its tickets. 1 to 4 are the copy's own processes. */
+const BOT_PLACE = 5;
+/** The group of the gateway's user. Only it and root may open a copy's web.sock. See targets/nexus/init.py. */
+const SOCKET_GROUP = 1000;
+
+/**
+ * The user of a copy's bot, as Docker takes it. No service and no other bot has this number, so what a broken-out
+ * browser uses up of the limits that Linux counts for each user number is only its own. Docker's own user of the
+ * image, 1000, is that of the gateway.
+ */
+export const botUser = (users: number): string => `${users + BOT_PLACE}:${SOCKET_GROUP}`;
 
 /** Reads the first number of a block. Returns undefined for anything that is not one. */
 export function parseUsers(text: string | undefined): number | undefined {

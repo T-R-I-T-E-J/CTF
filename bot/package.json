@@ -1,0 +1,12 @@
+{
+  "name": "@nexus/bot",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/visit.ts"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

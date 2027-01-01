@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { CopySettings } from '@nexus/contracts';
 import { CopyManager } from '../src/copies.ts';
 import { CopyDocker } from '../src/docker.ts';
-import { makeSettings } from './fixtures.ts';
+import { makeSettings, TOKEN } from './fixtures.ts';
 
 const OK = 'HTTP/1.1 200 OK\r\n';
 let socketsDir: string;
@@ -70,10 +70,12 @@ it.each(hostile)('list finishes when one copy %s', async (_name, state, answer) 
   await standIn(good, (socket) => socket.end(`${OK}Content-Length: 2\r\n\r\nok`));
   const docker = new CopyDocker();
   vi.spyOn(docker, 'list').mockResolvedValue(
-    [bad, good].map(({ copyId }) => ({ id: copyId, copyId, settings: 'x', users: 2_000_000_000, running: true, asleep: false })),
+    [bad, good].map(({ copyId }) => (
+      { id: copyId, copyId, settings: 'x', users: 2_000_000_000, running: true, asleep: false, startedAt: undefined })),
   );
+  vi.spyOn(docker, 'memory').mockResolvedValue(null);
   const started = performance.now();
-  const copies = await new CopyManager({ socketsDir, docker }).list();
+  const copies = await new CopyManager({ token: TOKEN, socketsDir, docker }).list();
   expect(performance.now() - started).toBeLessThan(3_000);
   expect(copies.map((copy) => copy.state)).toEqual([state, 'ready']);
   await vi.waitFor(() => expect(connections.size).toBe(0)); // nothing stays open
@@ -84,9 +86,12 @@ it.each(hostile.filter(([, state]) => state === 'failed'))(
   async (_name, _state, answer) => {
     const settings = makeSettings();
     const docker = new CopyDocker();
-    const container = { id: 'x', copyId: settings.copyId, settings: 'x', users: 2_000_000_000, running: true, asleep: false };
+    const container = {
+      id: 'x', copyId: settings.copyId, settings: 'x', users: 2_000_000_000, running: true, asleep: false, startedAt: undefined,
+    };
+    vi.spyOn(docker, 'list').mockResolvedValue([]);
     vi.spyOn(docker, 'find').mockResolvedValue({ container: undefined, volume: undefined });
-    vi.spyOn(docker, 'requireImage').mockResolvedValue();
+    vi.spyOn(docker, 'requireImage').mockResolvedValue('nexus-target:dev');
     vi.spyOn(docker, 'claimUsers').mockResolvedValue(2_000_000_000);
     vi.spyOn(docker, 'releaseUsers').mockResolvedValue();
     vi.spyOn(docker, 'createVolume').mockResolvedValue();
@@ -95,7 +100,7 @@ it.each(hostile.filter(([, state]) => state === 'failed'))(
     vi.spyOn(docker, 'isRunning').mockResolvedValue(true);
     const kill = vi.spyOn(docker, 'kill').mockResolvedValue();
     const started = performance.now();
-    const result = await new CopyManager({ socketsDir, docker, healthTimeoutMs: 500 }).ensure(settings);
+    const result = await new CopyManager({ token: TOKEN, socketsDir, docker, healthTimeoutMs: 500 }).ensure(settings);
     expect(result.state).toBe('failed');
     expect(performance.now() - started).toBeLessThan(1_500);
     expect(kill).toHaveBeenCalledOnce();
@@ -105,7 +110,7 @@ it.each(hostile.filter(([, state]) => state === 'failed'))(
 it('accepts only lower-case copy IDs, so that one ID cannot name two copies', async () => {
   const docker = new CopyDocker();
   const find = vi.spyOn(docker, 'find');
-  const manager = new CopyManager({ socketsDir, docker });
+  const manager = new CopyManager({ token: TOKEN, socketsDir, docker });
   const copyId = 'ABCDEF00-0000-4000-8000-000000000001';
   const settings = makeSettings({ copyId });
   for (const action of [

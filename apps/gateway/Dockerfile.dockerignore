@@ -1,0 +1,9 @@
+# Everything is left out but this list, so that a new file never gets into the image by accident.
+*
+!package.json
+!package-lock.json
+!packages/contracts/package.json
+!packages/contracts/src
+!apps/gateway/package.json
+!apps/gateway/src
+!tools/healthy.ts

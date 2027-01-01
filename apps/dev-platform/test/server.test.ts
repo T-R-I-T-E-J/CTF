@@ -1,7 +1,11 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { text } from 'node:stream/consumers';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { entryPassSchema } from '@nexus/contracts';
-import { ControllerError } from '../src/copies.ts';
+import { ControllerClient, ControllerError } from '../src/copies.ts';
 import { readConfig } from '../src/server.ts';
 import { event, falcon, FakeController, GATEWAY, otter, startPage } from './fixtures.ts';
 
@@ -35,6 +39,90 @@ describe('the page', () => {
   it('says when a copy is being reset', async () => {
     controller.state = 'resetting';
     expect((await page.get()).text).toContain('Being reset');
+  });
+});
+
+describe('its event', () => {
+  const access = { open: true, alwaysTeams: [], maxCopies: 30, idleSleepMinutes: 30 };
+  /** Another page, whose 10 seconds pass when the test says so. */
+  async function startWithTimer(prepare = () => {}) {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    await page.close();
+    controller = new FakeController();
+    prepare();
+    page = await startPage(controller);
+  }
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('is opened at the start and every 10 seconds', async () => {
+    await startWithTimer();
+    expect(controller.accesses).toEqual([[event.eventId, access]]);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(controller.accesses).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10_001);
+    expect(controller.accesses).toEqual(Array(3).fill([event.eventId, access]));
+    expect(page.log).toEqual([]);
+    expect((await page.get('/health')).status).toBe(200);
+  });
+
+  it('is tried again after a failure, which is logged and does not stop the page', async () => {
+    await startWithTimer(() => (controller.error = new ControllerError('gate_unreachable')));
+    const entry = { time: expect.any(String), action: 'open_event', team: null };
+    expect(page.log).toEqual([{ ...entry, result: 'gate_unreachable' }]);
+    controller.error = new TypeError('fetch failed with secret-text');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(page.log.slice(1)).toEqual([{ ...entry, result: 'unavailable: TypeError' }]);
+    controller.error = undefined;
+    expect((await page.get()).status).toBe(200);
+    expect((await page.get('/health')).status).toBe(503); // nobody could play yet
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await page.get('/health')).status).toBe(200);
+    expect(page.log).toHaveLength(2);
+  });
+
+  it('is no longer opened after the page has stopped', async () => {
+    await startWithTimer();
+    await page.close();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(controller.accesses).toHaveLength(1);
+    page = await startPage(controller); // for the shared close
+  });
+
+  it('needs a lab that is not degraded', async () => {
+    const health = { status: 'ok', gateBoot: 'one', running: 0, maxCopies: 30, freeMemoryBytes: 1, faults: [], orphans: [] };
+    let answer: object = health;
+    const server = createServer((_request, response) => response.end(JSON.stringify(answer))).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const client = new ControllerClient(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, 'token');
+    try {
+      await client.check();
+      answer = { ...health, status: 'degraded' };
+      await expect(client.check()).rejects.toMatchObject({ code: 'lab_degraded' });
+    } finally {
+      server.close();
+    }
+  });
+
+  it('is opened through PUT /events/{id}/access', async () => {
+    const received: unknown[] = [];
+    let status = 204;
+    const server = createServer(async (request, response) => {
+      const { method, url, headers } = request;
+      received.push([method, url, headers.authorization, JSON.parse(await text(request))]);
+      response.writeHead(status).end(status === 204 ? undefined : '{"error":"gate_unreachable"}');
+    }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const client = new ControllerClient(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, 'token');
+    try {
+      await client.setAccess(event.eventId, access);
+      expect(received).toEqual([['PUT', `/events/${event.eventId}/access`, 'Bearer token', access]]);
+      status = 502;
+      await expect(client.setAccess(event.eventId, access)).rejects.toMatchObject({ code: 'gate_unreachable' });
+    } finally {
+      server.close();
+    }
   });
 });
 
@@ -93,6 +181,13 @@ describe('entering', () => {
     controller.error = new ControllerError('image_missing');
     expect((await page.post('/enter', { team: 'falcon' })).status).toBe(503);
     expect(page.log[0]).toMatchObject({ result: 'image_missing' });
+  });
+  it('asks to try again when every place is in use', async () => {
+    controller.error = new ControllerError('no_places');
+    const { status, text } = await page.post('/enter', { team: 'falcon' });
+    expect(status).toBe(503);
+    expect(text).toContain('Try again.');
+    expect(page.log[0]).toMatchObject({ result: 'no_places' });
   });
   it('builds a new copy at the first entry after a start, and wakes it later', async () => {
     controller.state = 'failed';

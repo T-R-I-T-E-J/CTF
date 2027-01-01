@@ -1,11 +1,16 @@
-import { createPublicKey, type KeyObject } from 'node:crypto';
+import { createPublicKey, randomUUID, type KeyObject } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import {
   createServer, type IncomingMessage, type OutgoingHttpHeaders, type Server, type ServerResponse,
 } from 'node:http';
-import { isAbsolute, join } from 'node:path';
+import { BlockList, isIP } from 'node:net';
+import { isAbsolute, join, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { Access } from './access.ts';
+import { Activity, areaOf } from './activity.ts';
+import { readBody } from './body.ts';
+import { createControl, listenPrivately } from './control.ts';
 import { forward } from './forward.ts';
 import { checkAddress, COOKIE_NAME, DEV_COOKIE_NAME } from './headers.ts';
 import { DEFAULT_LIMITS, RateLimit, Slots, TeamActivity, type Limits } from './limits.ts';
@@ -31,6 +36,10 @@ export interface LogEntry {
 }
 
 export interface GatewayOptions {
+  /** Shared with the private listener, which opens and closes events and ends sessions. */
+  access: Access;
+  activity: Activity;
+  sessions: Sessions;
   publicKey: KeyObject | CryptoKey;
   /** Where the nexus-sockets volume is mounted here. */
   socketsDir: string;
@@ -38,60 +47,77 @@ export interface GatewayOptions {
   platformUrl: string;
   /** Uses a cookie that works without HTTPS. */
   insecureDev: boolean;
+  /** The HTTPS proxy in front. Only it may say for whom it asks. */
+  proxies?: BlockList;
   log: (entry: LogEntry) => void;
   limits?: Limits;
 }
 
+/** What is found out about a request on its way, for the log and the activity. */
+interface Notes {
+  copyId: string | null;
+  reason?: string;
+  /** Set when the request has reached the copy. */
+  forwardedFor?: Session;
+}
+
 export function createGateway(options: GatewayOptions): Server {
-  const { publicKey, socketsDir, insecureDev, log, limits = DEFAULT_LIMITS } = options;
+  const { access, activity, sessions, publicKey, socketsDir, insecureDev, proxies, log, limits = DEFAULT_LIMITS } = options;
   const platformUrl = new URL(options.platformUrl);
   const cookieName = insecureDev ? DEV_COOKIE_NAME : COOKIE_NAME;
   const cookieAttributes = `Path=/; HttpOnly; ${insecureDev ? '' : 'Secure; '}SameSite=Strict`;
   const passes = new PassChecker(publicKey);
-  const sessions = new Sessions();
   const failedEntries = new RateLimit(limits.failedEntry);
   const teamRate = new RateLimit(limits.team);
   const playerRate = new RateLimit(limits.player);
-  const activity = new TeamActivity();
+  const teamActivity = new TeamActivity();
   const copySlots = new Slots(limits.copyAtOnce);
   const playerSlots = new Slots(limits.playerAtOnce);
 
-  /** `use` reports which copy the request belongs to, for the log. */
-  async function answer(request: IncomingMessage, response: ServerResponse, use: (copyId: string) => void) {
+  async function answer(request: IncomingMessage, response: ServerResponse, notes: Notes) {
     const { method, url } = request as { method: string; url: string };
     checkForm(request);
-    if (url === '/__gate/ready') return ready(method, response);
-    if (url === '/__gate/enter') return enter(request, response, use);
+    if (url === '/__gate/ready') return ready(method, response, notes);
+    if (url === '/__gate/enter') return enter(request, response, notes);
     checkAddress(url);
     // A service worker would stay in the browser and could act on another team's pages later.
     if (request.headers['service-worker'] !== undefined) throw new Refused(403);
     const session = sessions.find(readGateCookie(request.headers.cookie, cookieName) ?? '');
     if (!session) throw new Refused(401);
-    use(session.copyId);
-    await withinLimits(session, () =>
-      forward(request, response, join(socketsDir, session.copyId), session.ended, limits));
+    notes.copyId = session.copyId;
+    if (!access.allows(session)) throw eventClosed();
+    await withinLimits(session, () => {
+      const reached = () => void (notes.forwardedFor = session);
+      return forward(request, response, join(socketsDir, session.copyId), session.ended, limits, reached);
+    });
   }
 
-  async function ready(method: string, response: ServerResponse) {
+  async function ready(method: string, response: ServerResponse, notes: Notes) {
     if (method !== 'GET' && method !== 'HEAD') throw new Refused(405);
-    const usable = await stat(socketsDir).then((folder) => folder.isDirectory(), () => false);
-    response.writeHead(usable ? 200 : 503, { 'Content-Length': 0, 'Cache-Control': 'no-store' }).end();
+    try {
+      if (!(await stat(socketsDir)).isDirectory()) notes.reason = 'NOT_A_FOLDER';
+    } catch (error) {
+      notes.reason = reasonFor(error);
+    }
+    response.writeHead(notes.reason === undefined ? 200 : 503, { 'Content-Length': 0, 'Cache-Control': 'no-store' }).end();
   }
 
-  async function enter(request: IncomingMessage, response: ServerResponse, use: (copyId: string) => void) {
+  async function enter(request: IncomingMessage, response: ServerResponse, notes: Notes) {
     const { state, pass } = await checkEntry(request);
+    // Nothing waits from here on, so the event cannot close before the session exists.
+    if (!access.allows(pass)) throw eventClosed();
     const current = readGateCookie(request.headers.cookie, cookieName) ?? '';
     const headers: OutgoingHttpHeaders = { Location: '/', 'Content-Length': 0, 'Cache-Control': 'no-store' };
-    if (state === 'fresh') {
+    if (state === 'fresh' && !access.isStale(pass)) {
       sessions.remove(current);
       headers['Set-Cookie'] = `${cookieName}=${sessions.create(pass)}; ${cookieAttributes}`;
     } else {
-      // Somebody went back to the entry form and sent it again. Without the cookie, nobody knows which copy the
-      // browser would open, so then the player must enter again.
+      // Somebody went back to the entry form and sent it again, or the pass is too old. Without the cookie, nobody
+      // knows which copy the browser would open, so then the player must enter again.
       const session = sessions.find(current);
       if (session?.copyId !== pass.copyId || session.userId !== pass.userId) throw new Refused(401);
     }
-    use(pass.copyId);
+    notes.copyId = pass.copyId;
     response.writeHead(303, headers).end();
   }
 
@@ -106,14 +132,14 @@ export function createGateway(options: GatewayOptions): Server {
       return checked;
     } catch (error) {
       if (!(error instanceof Refused)) throw error;
-      const retryAfter = failedEntries.take(request.socket.remoteAddress ?? '');
+      const retryAfter = failedEntries.take(visitorAddress(request, proxies));
       throw retryAfter ? new Refused(429, { retryAfter }) : error;
     }
   }
 
   async function withinLimits({ copyId, teamId, userId }: Session, task: () => Promise<void>) {
     // Noted also when refused: a player who used everything must not keep a teammate unseen.
-    const teammateActive = activity.note(teamId, userId);
+    const teammateActive = teamActivity.note(teamId, userId);
     // The player first, so that a refused request takes nothing from the team.
     const retryAfter = (teammateActive && playerRate.take(userId)) || teamRate.take(teamId);
     if (retryAfter) throw new Refused(429, { retryAfter });
@@ -155,28 +181,47 @@ export function createGateway(options: GatewayOptions): Server {
     },
     async (request, response) => {
       const started = performance.now();
-      let copyId: string | null = null;
-      let reason: string | undefined;
+      const notes: Notes = { copyId: null };
       const closed = new Promise((resolve) => response.once('close', resolve));
       // An error of a connection that is already lost must not end the process. 'close' always follows.
       request.on('error', () => {});
       response.on('error', () => {});
       try {
-        await answer(request, response, (id) => (copyId = id));
+        await answer(request, response, notes);
       } catch (error) {
         const refused = error instanceof Refused ? error : new Refused(500, { reason: reasonFor(error) });
-        reason = refused.reason;
+        if (refused.reason !== undefined) notes.reason = refused.reason;
         await refuse(request, response, refused);
       }
       await closed;
       const status = response.headersSent ? response.statusCode : 499;
       const durationMs = Math.round(performance.now() - started);
-      const entry = { time: new Date().toISOString(), copyId, method: request.method!, status, durationMs };
+      const time = new Date().toISOString();
+      const { copyId, reason, forwardedFor } = notes;
+      const method = request.method!;
+      if (forwardedFor) {
+        const { userId } = forwardedFor;
+        activity.add({ at: time, copyId: forwardedFor.copyId, userId, method, area: areaOf(request.url!), status });
+      }
+      const entry = { time, copyId, method, status, durationMs };
       log(reason === undefined ? entry : { ...entry, reason });
     },
   );
   server.maxConnections = MAX_CONNECTIONS;
   return server;
+}
+
+function eventClosed(): Refused {
+  return new Refused(403, { page: 'closed' });
+}
+
+/** Who sent the request. Behind the proxy, that is the last entry of the header: anything before it may be invented. */
+function visitorAddress({ socket, headers }: IncomingMessage, proxies?: BlockList): string {
+  const sender = socket.remoteAddress ?? '';
+  const family = isIP(sender);
+  if (!proxies || family === 0 || !proxies.check(sender, family === 6 ? 'ipv6' : 'ipv4')) return sender;
+  const last = String(headers['x-forwarded-for'] ?? '').split(',').at(-1)!.trim();
+  return isIP(last) === 0 ? sender : last;
 }
 
 /** Node's parser already refuses a request with both a Content-Length and a Transfer-Encoding. */
@@ -189,23 +234,9 @@ function checkForm({ method, headers }: IncomingMessage): void {
 async function readPass(request: IncomingMessage): Promise<string> {
   const type = request.headers['content-type']?.split(';', 1)[0]!.trim().toLowerCase();
   if (type !== 'application/x-www-form-urlencoded') throw new Refused(400);
-  const [pass, ...more] = new URLSearchParams(await readBody(request)).getAll('pass');
+  const [pass, ...more] = new URLSearchParams(await readBody(request, MAX_FORM)).getAll('pass');
   if (!pass || more.length > 0) throw new Refused(400);
   return pass;
-}
-
-function readBody(request: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    request.on('data', (chunk: Buffer) => {
-      size += chunk.length;
-      if (size <= MAX_FORM) chunks.push(chunk);
-      else reject(new Refused(413));
-    });
-    request.on('end', () => resolve(Buffer.concat(chunks).toString()));
-    request.on('close', () => reject(new Refused(400)));
-  });
 }
 
 export function readConfig(env: NodeJS.ProcessEnv) {
@@ -225,7 +256,41 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   if (username || password || (protocol !== 'https:' && !(insecureDev && protocol === 'http:'))) {
     throw new Error('PLATFORM_URL must be an https address without a password');
   }
-  return { publicKey: readPublicKey(env.GATE_PUBLIC_KEY ?? ''), socketsDir, platformUrl, host, port, insecureDev };
+  const controlSocket = env.GATE_CONTROL_SOCKET || undefined;
+  if (controlSocket !== undefined && !isAbsolute(controlSocket)) {
+    throw new Error('GATE_CONTROL_SOCKET must be the full path of a socket file');
+  }
+  // The folders in there belong to the copies.
+  if (controlSocket !== undefined && relative(socketsDir, controlSocket).split('/', 1)[0] !== '..') {
+    throw new Error('GATE_CONTROL_SOCKET must not be inside SOCKETS_DIR');
+  }
+  return {
+    publicKey: readPublicKey(env.GATE_PUBLIC_KEY ?? ''),
+    socketsDir,
+    platformUrl,
+    host,
+    port,
+    insecureDev,
+    proxies: readProxies(env.GATE_PROXY_ADDRESSES ?? ''),
+    controlSocket,
+  };
+}
+
+/** Reads addresses and ranges, such as `10.0.0.2, 10.1.0.0/16`. */
+function readProxies(text: string): BlockList {
+  const proxies = new BlockList();
+  if (text === '') return proxies;
+  for (const entry of text.split(',')) {
+    const [address, bits, ...more] = entry.trim().split('/') as [string, ...string[]];
+    const family = isIP(address);
+    const longest = family === 6 ? 128 : 32;
+    const prefix = bits === undefined ? longest : /^\d{1,3}$/.test(bits) ? Number(bits) : Infinity;
+    if (family === 0 || prefix > longest || more.length > 0) {
+      throw new Error('GATE_PROXY_ADDRESSES must be addresses or ranges with commas between them');
+    }
+    proxies.addSubnet(address, prefix, family === 6 ? 'ipv6' : 'ipv4');
+  }
+  return proxies;
 }
 
 /** The error never repeats the value, which might be a private key by mistake. */
@@ -241,9 +306,14 @@ function readPublicKey(text: string): KeyObject {
 }
 
 if (import.meta.main) {
-  const { host, port, ...options } = readConfig(process.env);
-  const server = createGateway({ ...options, log: (entry) => console.log(JSON.stringify(entry)) });
-  server.listen(port, host);
+  const { host, port, controlSocket, ...options } = readConfig(process.env);
+  const parts = { access: new Access(new Date()), activity: new Activity(), sessions: new Sessions() };
+  const server = createGateway({ ...options, ...parts, log: (entry) => console.log(JSON.stringify(entry)) });
+  server.listen(port, host, () => {
+    // Only now, because it replaces the socket file. A second gateway fails at the port, before it could take the file
+    // away from the first. Without this listener nobody can open an event, so every event stays closed.
+    if (controlSocket !== undefined) listenPrivately(createControl({ ...parts, boot: randomUUID() }), controlSocket);
+  });
   // Lets running requests finish. Sessions are in memory only, so players enter again afterwards.
   process.on('SIGTERM', () => server.close(() => process.exit(0)));
 }

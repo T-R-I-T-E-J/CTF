@@ -1,8 +1,8 @@
 import { once } from 'node:events';
 import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { CopyState } from '@nexus/contracts';
-import { ControllerClient } from '../src/copies.ts';
+import type { CopyState, EventAccess } from '@nexus/contracts';
+import type { Controller } from '../src/copies.ts';
 import { makeEvent } from '../src/event.ts';
 import { createKeys, parseKeys } from '../src/keys.ts';
 import { createPlatform, type LogEntry } from '../src/server.ts';
@@ -18,6 +18,8 @@ export class FakeController {
   error: Error | undefined;
   calls: string[] = [];
   delay: Promise<unknown> | undefined;
+  /** What it was asked to open or close. */
+  accesses: [eventId: string, access: EventAccess][] = [];
 
   async ensure({ copyId }: { copyId: string }) {
     return this.#answer('ensure', copyId);
@@ -27,9 +29,13 @@ export class FakeController {
   }
   async list() {
     if (this.error) throw this.error;
-    return [{ copyId: falcon.copyId, state: this.state, lastActiveAt: null }];
+    return [{ copyId: falcon.copyId, state: this.state, lastActiveAt: null, memoryBytes: null }];
   }
   async check() {
+    if (this.error) throw this.error;
+  }
+  async setAccess(eventId: string, access: EventAccess) {
+    this.accesses.push([eventId, access]);
     if (this.error) throw this.error;
   }
   async #answer(action: string, copyId: string) {
@@ -41,7 +47,7 @@ export class FakeController {
 }
 
 /** The page on a free port. Requests carry the right Host and Origin unless changed. */
-export async function startPage(controller: Pick<ControllerClient, 'ensure' | 'reset' | 'list' | 'check'>) {
+export async function startPage(controller: Controller) {
   const log: LogEntry[] = [];
   const clock = { now: Date.parse('2026-12-29T12:00:00Z') };
   const options = { event, controller, entryKey: keys.entryKey, gatewayUrl: GATEWAY, pageUrl: 'http://localhost' };

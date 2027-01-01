@@ -1,9 +1,11 @@
 // The inside of `./dev up` and `./dev down`. Runs in the toolbox, with the Docker socket.
-import { chownSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, chownSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { CopyManager } from '../apps/controller/src/copies.ts';
 import { DEV_EVENT_ID, makeTeams } from '../apps/dev-platform/src/event.ts';
 import { createKeys, parseKeys, publicKeyOf } from '../apps/dev-platform/src/keys.ts';
 import { docker, findForeignObjects, isPortUsable, isRunning } from './docker-checks.ts';
+import { buildImage, type ImageName } from './images.ts';
 
 /** As in compose.dev.yaml. */
 const PROJECT = 'nexus-dev';
@@ -11,6 +13,8 @@ const COMPOSE = ['compose', '-f', 'compose.dev.yaml', '--progress', 'quiet'];
 const NODE_USER = 1000;
 /** Where ./dev mounts the nexus-dev-secrets volume. */
 const SECRETS = '/secrets';
+/** Where ./dev mounts the nexus-gate-control volume. */
+const CONTROL = '/control';
 
 async function up(): Promise<void> {
   const { PAGE_PORT, GATEWAY_PORT } = process.env;
@@ -28,13 +32,20 @@ async function up(): Promise<void> {
   const keys = parseKeys(text);
 
   console.log('Building the Nexus website …');
-  const build = docker(['build', '--quiet', '--force-rm', '--tag', 'nexus-target:dev', 'targets/nexus']);
-  if (!build.ok) fail(`The Nexus website could not be built. Docker says:\n${lastLines(build.stderr)}`);
+  build('nexus', 'The Nexus website');
+  console.log('Building the controller and the gateway …');
+  build('controller', 'The controller');
+  build('gateway', 'The gateway');
+  console.log('Building the support agent …');
+  build('bot', 'The support agent');
 
   console.log('Starting the services …');
   const wasRunning = isRunning(PROJECT);
   writeSecret('controller', 'token', keys.controllerToken, 0);
   writeSecret('page', 'keys.json', text, NODE_USER);
+  // The gateway makes its control socket there. A new volume belongs to root.
+  chownSync(CONTROL, NODE_USER, NODE_USER);
+  chmodSync(CONTROL, 0o700);
   const start = docker([...COMPOSE, 'up', '--detach', '--wait', '--wait-timeout', '90'], {
     ...process.env, GATE_PUBLIC_KEY: publicKeyOf(keys),
   });
@@ -48,11 +59,17 @@ async function up(): Promise<void> {
   console.log(`\nReady. Open http://localhost:${page} in a browser.\nStop with ./dev down`);
 }
 
+function build(name: ImageName, title: string): void {
+  const { ok, stderr } = buildImage(name);
+  if (!ok) fail(`${title} could not be built. Docker says:\n${lastLines(stderr)}`);
+}
+
 async function down(): Promise<void> {
   requireOwnProject();
   const stop = docker([...COMPOSE, 'down']);
   if (!stop.ok) fail(`The services could not be stopped. Docker says:\n${lastLines(stop.stderr)}`);
-  const copies = new CopyManager({ socketsDir: '/sockets' });
+  // This manager only removes copies, so it needs no real token.
+  const copies = new CopyManager({ token: randomBytes(32).toString('hex'), socketsDir: '/sockets' });
   await Promise.all(makeTeams(DEV_EVENT_ID).map(({ copyId }) => copies.remove(copyId)));
   console.log('Stopped. The two development copies and their data are removed.');
 }

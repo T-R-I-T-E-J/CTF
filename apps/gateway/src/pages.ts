@@ -1,6 +1,6 @@
 import type { ServerResponse } from 'node:http';
 
-const PAGES: Record<number, [title: string, text: string]> = {
+const PAGES: Record<number | 'closed', [title: string, text: string]> = {
   400: ['Request refused', 'The gateway could not accept this request.'],
   401: ['Please enter again', 'You are not signed in here, or your entry has expired. Open Nexus again from the platform.'],
   403: ['Request refused', 'This request is not allowed here.'],
@@ -12,12 +12,15 @@ const PAGES: Record<number, [title: string, text: string]> = {
   502: ['Unusable answer', 'Your copy of Nexus gave an answer that cannot be shown. If this continues, reset it on the platform.'],
   503: ['Nexus is asleep', 'Your copy of Nexus is asleep or not ready. Return to the platform and enter again to wake it.'],
   504: ['No answer', 'Your copy of Nexus took too long to answer. Try again, or return to the platform.'],
+  closed: ['Nexus is closed', 'Nexus is closed at the moment. Your work is saved.'],
 };
 
 interface RefusedDetails {
   retryAfter?: number;
   /** For the log, when something unexpected happened. A short code, never a message. */
   reason?: string;
+  /** Another page than the usual one for the status. */
+  page?: 'closed';
 }
 
 /** Why the gateway does not serve a request. */
@@ -25,12 +28,14 @@ export class Refused extends Error {
   readonly status: number;
   readonly retryAfter: number | undefined;
   readonly reason: string | undefined;
+  readonly page: 'closed' | undefined;
 
-  constructor(status: number, { retryAfter, reason }: RefusedDetails = {}) {
+  constructor(status: number, { retryAfter, reason, page }: RefusedDetails = {}) {
     super(`refused with ${status}`);
     this.status = status;
     this.retryAfter = retryAfter;
     this.reason = reason;
+    this.page = page;
   }
 }
 
@@ -47,8 +52,8 @@ export interface PageOptions {
   goHome: boolean;
 }
 
-export function writePage(response: ServerResponse, { status, retryAfter }: Refused, options: PageOptions): void {
-  const [title, text] = PAGES[status]!;
+export function writePage(response: ServerResponse, { status, retryAfter, page }: Refused, options: PageOptions): void {
+  const [title, text] = PAGES[page ?? status]!;
   const refresh = options.goHome ? '<meta http-equiv="refresh" content="0; url=/">\n' : '';
   const html = `<!DOCTYPE html>
 <html lang="en">

@@ -10,5 +10,5 @@
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["vitest.config.ts", "packages/*/src", "packages/*/test", "apps/*/src", "apps/*/test", "tools"]
+  "include": ["vitest.config.ts", "packages/*/src", "packages/*/test", "apps/*/src", "apps/*/test", "bot/src", "tests", "tools"]
 }

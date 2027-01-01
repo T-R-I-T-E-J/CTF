@@ -1,16 +1,16 @@
-import { randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
-import type { Socket } from 'node:net';
+import { BlockList, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { generateKeyPair, SignJWT, UnsecuredJWT } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntryPass } from '@nexus/core';
 import { DEFAULT_LIMITS } from '../src/limits.ts';
-import { readConfig, type GatewayOptions } from '../src/server.ts';
+import { readConfig } from '../src/server.ts';
 import {
-  COOKIE, makePlayer, OK, PLATFORM, privateKey, publicKey, startGateway, type Player, type TestGateway,
+  COOKIE, EVENT, makePlayer, OK, PLATFORM, privateKey, publicKey, startGateway, type Player, type TestGateway,
 } from './fixtures.ts';
 
 let gateway: TestGateway;
@@ -26,7 +26,7 @@ afterEach(async () => {
 });
 
 /** Replaces the gateway by one with other options. */
-async function restart(options: Partial<GatewayOptions>) {
+async function restart(options: Parameters<typeof startGateway>[0]) {
   await gateway.close();
   gateway = await startGateway(options);
 }
@@ -133,6 +133,77 @@ describe('entering', () => {
     expect((await gateway.post(JSON.stringify({ pass }), { 'content-type': 'application/json' })).status).toBe(400);
     expect((await gateway.post(`pass=${pass}&fill=${'x'.repeat(4096)}`)).status).toBe(413);
     expect((await gateway.submit(pass)).status).toBe(303);
+  });
+
+  it('refuses entry to an event that nobody opened', async () => {
+    const response = await gateway.submit(await newPass(makePlayer({ eventId: randomUUID() })));
+    expect(response.status).toBe(403);
+    expect(response.headers.getSetCookie()).toEqual([]);
+    const page = await response.text();
+    expect(page).toContain('Nexus is closed at the moment. Your work is saved.');
+    expect(page).toContain(`href="${PLATFORM}"`);
+  });
+
+  it('refuses a pass issued before the gateway started', async () => {
+    const started = Date.now() - 3_600_000;
+    vi.useFakeTimers({ toFake: ['Date'], now: started });
+    const [before, sameSecond] = [
+      await createEntryPass(privateKey, player, new Date(started - 1_000)),
+      await createEntryPass(privateKey, player, new Date(started)),
+    ];
+    for (const pass of [before, sameSecond]) {
+      for (let n = 0; n < 2; n++) expect((await gateway.submit(pass)).status).toBe(401);
+    }
+    vi.setSystemTime(started + 1_000);
+    expect((await gateway.submit(await newPass())).status).toBe(303);
+  });
+
+  it('does not forward for a session whose event is closed', async () => {
+    const received = await gateway.copy(player);
+    const cookie = await gateway.enter(player);
+    gateway.access.set(EVENT, { open: false, alwaysTeams: [] });
+    const response = await gateway.get('/', cookie);
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain('Nexus is closed');
+    expect(received).toEqual([]);
+  });
+
+  const proxyAt = (address: string) => {
+    const proxies = new BlockList();
+    proxies.addAddress(address);
+    return proxies;
+  };
+  /** The status of a failed entry that claims to come from there. */
+  const failFrom = async (forwarded: string) =>
+    (await gateway.submit('wrong', { 'x-forwarded-for': forwarded })).status;
+
+  it('counts failed entries per visitor behind the proxy', async () => {
+    await restart({ limits: { ...DEFAULT_LIMITS, failedEntry: { perSecond: 0.1, burst: 1 } }, proxies: proxyAt('127.0.0.1') });
+    expect([await failFrom('192.0.2.1'), await failFrom('192.0.2.1'), await failFrom('192.0.2.2')]).toEqual([401, 429, 401]);
+    // Only the last entry is the proxy's own. The visitor may have sent the others.
+    expect([await failFrom('192.0.2.9, 192.0.2.1'), await failFrom('192.0.2.1, 2001:db8::1')]).toEqual([429, 401]);
+    // Without a usable entry, the proxy itself counts.
+    expect([await failFrom('nonsense'), await failFrom('192.0.2.7, other')]).toEqual([401, 429]);
+  });
+
+  it('ignores X-Forwarded-For from anybody but the proxy', async () => {
+    for (const proxies of [undefined, proxyAt('192.0.2.50')]) {
+      const failedEntry = { perSecond: 0.1, burst: 1 };
+      await restart({ limits: { ...DEFAULT_LIMITS, failedEntry }, ...(proxies && { proxies }) });
+      expect([await failFrom('192.0.2.1'), await failFrom('192.0.2.2')]).toEqual([401, 429]);
+    }
+  });
+
+  it('lets 60 people behind one address enter, although each sends one used pass first', async () => {
+    const people = Array.from({ length: 60 }, () => makePlayer());
+    const statuses = await Promise.all(people.map(async (person) => {
+      const used = await newPass(person);
+      await gateway.submit(used);
+      const again = await gateway.submit(used);
+      const wrong = await gateway.submit('wrong');
+      return [again.status, wrong.status, (await gateway.submit(await newPass(person))).status];
+    }));
+    expect(statuses).toEqual(people.map(() => [401, 401, 303]));
   });
 
   it('limits failed attempts without stopping a good pass from the same address', async () => {
@@ -691,6 +762,24 @@ describe('a hacked copy', () => {
 });
 
 describe('ready and logs', () => {
+  it('logs why it is not ready', async () => {
+    await rm(gateway.socketsDir, { recursive: true });
+    await gateway.get('/__gate/ready');
+    await writeFile(gateway.socketsDir, '');
+    const response = await gateway.get('/__gate/ready');
+    expect([response.status, await response.text()]).toEqual([503, '']);
+    await vi.waitFor(() => expect(gateway.log.map(({ reason }) => reason)).toEqual(['ENOENT', 'NOT_A_FOLDER']));
+  });
+
+  it('logs an unexpected fault in the pass check, but not a wrong pass', async () => {
+    await restart({ publicKey: generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey });
+    const pass = await newPass();
+    expect((await gateway.submit(pass)).status).toBe(500);
+    expect((await gateway.submit('wrong')).status).toBe(401);
+    await vi.waitFor(() => expect(gateway.log).toHaveLength(2));
+    expect(gateway.log.map(({ status, reason }) => [status, reason])).toEqual([[500, 'DOMException'], [401, undefined]]);
+  });
+
   it('says that it is ready, and nothing else', async () => {
     const response = await gateway.get('/__gate/ready');
     expect([response.status, await response.text()]).toEqual([200, '']);
@@ -725,7 +814,30 @@ describe('readConfig', async () => {
     expect(readConfig(good)).toEqual({
       publicKey: expect.objectContaining({ type: 'public', asymmetricKeyType: 'ed25519' }),
       socketsDir: '/tmp', platformUrl: PLATFORM, host: '127.0.0.1', port: 7002, insecureDev: false,
+      proxies: expect.any(BlockList), controlSocket: undefined,
     }));
+
+  it('reads the addresses of the proxy and the control socket', () => {
+    const { proxies, controlSocket } = readConfig({
+      ...good, GATE_PROXY_ADDRESSES: '192.0.2.1, 10.1.0.0/16,2001:db8::/32', GATE_CONTROL_SOCKET: '/control/gate.sock',
+    });
+    expect(controlSocket).toBe('/control/gate.sock');
+    const known = (address: string) => proxies.check(address, address.includes(':') ? 'ipv6' : 'ipv4');
+    expect(['192.0.2.1', '192.0.2.2', '10.1.2.3', '10.2.0.1', '2001:db8::7', '2001:db9::1'].map(known))
+      .toEqual([true, false, true, false, true, false]);
+  });
+
+  it('refuses a control socket among the sockets of the copies', () => {
+    for (const path of ['/tmp/gate.sock', '/tmp/one/gate.sock', '/other/../tmp/gate.sock', '/tmp/..gate.sock']) {
+      expect(() => readConfig({ ...good, GATE_CONTROL_SOCKET: path }), path).toThrow('GATE_CONTROL_SOCKET');
+    }
+    expect(readConfig({ ...good, GATE_CONTROL_SOCKET: '/tmp-control/gate.sock' }).controlSocket).toBeDefined();
+  });
+
+  it('trusts no proxy and opens no control socket when the settings are empty', () => {
+    const { proxies, controlSocket } = readConfig({ ...good, GATE_PROXY_ADDRESSES: '', GATE_CONTROL_SOCKET: '' });
+    expect([proxies.rules, controlSocket]).toEqual([[], undefined]);
+  });
 
   it('reads every setting', () =>
     expect(readConfig({
@@ -738,7 +850,9 @@ describe('readConfig', async () => {
     ['PLATFORM_URL', undefined], ['PLATFORM_URL', 'platform.example'], ['PLATFORM_URL', 'javascript:alert(1)'],
     ['PLATFORM_URL', 'http://platform.example'], ['PLATFORM_URL', 'https://user:pw@platform.example'],
     ['GATE_PORT', '0'], ['GATE_PORT', '70x'], ['GATE_PORT', '65536'], ['GATE_HOST', ''],
-    ['GATE_INSECURE_DEV', 'yes'],
+    ['GATE_INSECURE_DEV', 'yes'], ['GATE_CONTROL_SOCKET', 'gate.sock'],
+    ['GATE_PROXY_ADDRESSES', 'proxy'], ['GATE_PROXY_ADDRESSES', '10.0.0.0/33'], ['GATE_PROXY_ADDRESSES', '10.0.0.0/'],
+    ['GATE_PROXY_ADDRESSES', '10.0.0.0/8/8'], ['GATE_PROXY_ADDRESSES', '10.0.0.1,'],
   ])('refuses %s=%j', (name, value) => expect(() => readConfig({ ...good, [name]: value })).toThrow(name));
 
   it('refuses a private key and insecure development in production', async () => {

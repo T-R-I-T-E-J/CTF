@@ -2,7 +2,6 @@
 name: nexus-dev
 
 x-service: &service
-  image: nexus-toolbox
   pull_policy: never
   init: true
   read_only: true
@@ -20,32 +19,38 @@ services:
   # Root, because it needs the Docker socket, which gives full control of the computer anyway.
   controller:
     <<: *service
-    command: [node, apps/controller/src/server.ts]
+    image: nexus-controller:dev
+    # The control socket is for the gateway's user only, and root without this may not open it.
+    cap_add: [DAC_OVERRIDE]
     environment:
       CONTROLLER_HOST: 0.0.0.0
       CONTROLLER_TOKEN_FILE: /run/keys/token
+      GATE_CONTROL_SOCKET: /control/gate.sock
       SOCKETS_DIR: /sockets
     networks: [control]
     volumes:
       - { type: bind, source: /var/run/docker.sock, target: /var/run/docker.sock }
       - { type: volume, source: nexus-sockets, target: /sockets }
       - { type: volume, source: nexus-dev-secrets, target: /run/keys, read_only: true, volume: { subpath: controller } }
+      - { type: volume, source: nexus-gate-control, target: /control, read_only: true }
 
   gateway:
     <<: *service
+    image: nexus-gateway:dev
     user: node
-    command: [node, apps/gateway/src/server.ts]
     environment:
       GATE_HOST: 0.0.0.0
       GATE_PORT: "7002"
       GATE_INSECURE_DEV: "1"
       GATE_PUBLIC_KEY: ${GATE_PUBLIC_KEY-}
       PLATFORM_URL: http://localhost:${PAGE_PORT:-3000}
+      GATE_CONTROL_SOCKET: /control/gate.sock
       SOCKETS_DIR: /sockets
     networks: [gateway]
     ports: ["127.0.0.1:${GATEWAY_PORT:-8089}:7002"]
     volumes:
       - { type: volume, source: nexus-sockets, target: /sockets, read_only: true }
+      - { type: volume, source: nexus-gate-control, target: /control }
     healthcheck: &health
       test: [CMD, node, tools/healthy.ts, "http://127.0.0.1:7002/__gate/ready"]
       interval: 60s
@@ -55,6 +60,7 @@ services:
 
   page:
     <<: *service
+    image: nexus-toolbox
     user: node
     command: [node, apps/dev-platform/src/server.ts]
     environment:
@@ -67,11 +73,13 @@ services:
       PAGE_URL: http://localhost:${PAGE_PORT:-3000}
     networks: [control, page]
     ports: ["127.0.0.1:${PAGE_PORT:-3000}:3000"]
+    # The page opens its event when it starts, and tries again only after 10 seconds.
+    depends_on: { controller: { condition: service_started }, gateway: { condition: service_healthy } }
     volumes:
       - { type: volume, source: nexus-dev-secrets, target: /run/keys, read_only: true, volume: { subpath: page } }
     healthcheck:
       <<: *health
-      # Healthy only when the controller and Docker answer too.
+      # Healthy only when the controller, Docker and the gateway answer too, and the event is open.
       test: [CMD, node, tools/healthy.ts, "http://127.0.0.1:3000/health"]
 
 networks:
@@ -84,5 +92,7 @@ networks:
 volumes:
   # Shared with the copies, which the controller creates outside Compose, so the name must stay as it is.
   nexus-sockets: { name: nexus-sockets, external: true }
+  # Holds the socket with which the controller commands the gateway. Never for a copy or the page.
+  nexus-gate-control: { name: nexus-gate-control, external: true }
   # Filled by ./dev up and removed by ./dev down.
   nexus-dev-secrets: { name: nexus-dev-secrets, external: true }

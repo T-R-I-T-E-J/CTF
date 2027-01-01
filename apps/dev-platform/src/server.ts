@@ -4,19 +4,20 @@ import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type Server } from 'node:http';
 import { createEntryPass } from '@nexus/core';
 import { type Controller, ControllerClient, ControllerError, TeamCopies } from './copies.ts';
-import { DEV_EVENT_ID, type DevEvent, makeEvent, type Team } from './event.ts';
+import { DEV_EVENT_ID, type DevEvent, EVENT_ACCESS, makeEvent, type Team } from './event.ts';
 import { Game } from './game.ts';
 import { parseKeys } from './keys.ts';
 import { describeSubmission, homePage, messagePage, type Notice, passPage } from './pages.ts';
 
 const MAX_FORM = 4 * 1024;
+const OPEN_EVENT_EVERY_MS = 10_000;
 const COPY_FAILED = 'Your Nexus site could not start. Try again. If that does not help, press Reset or ask an organiser.';
 
 /** Everything a log line may hold. `result` is a state, a result or a short error code. */
 export interface LogEntry {
   time: string;
   action: string;
-  team: string;
+  team: string | null;
   result: string;
 }
 
@@ -54,6 +55,7 @@ export function createPlatform(options: PlatformOptions): Server {
   const signingKey = entryKey.toCryptoKey('Ed25519', false, ['sign']) as CryptoKey;
   const game = new Game(event, now);
   const copies = new TeamCopies(controller, event.settingsFor, now);
+  let eventOpen = false;
   const actions: Record<string, (team: Team, form: URLSearchParams) => Promise<Answer>> = {
     '/enter': enter, '/submit': submit, '/reset': reset,
   };
@@ -61,7 +63,8 @@ export function createPlatform(options: PlatformOptions): Server {
   async function answer(request: IncomingMessage): Promise<Answer> {
     const { method, url = '' } = request;
     if (url === '/health') {
-      return copies.check().then(() => ({ status: 200, body: '' }), () => ({ status: 503, body: '' }));
+      // Nobody can play before the event is open.
+      return copies.check().then(() => ({ status: eventOpen ? 200 : 503, body: '' }), () => ({ status: 503, body: '' }));
     }
     // Another host name means that some website points its own name at this computer.
     if (request.headers.host !== page.host) throw new Refused(403, `Open this page at ${page.origin}.`);
@@ -83,14 +86,24 @@ export function createPlatform(options: PlatformOptions): Server {
     return { status, body: homePage(event, game, await copies.states(), notice), headers };
   }
 
-  function write(action: string, { slug }: Team, result: string) {
-    log({ time: new Date(now()).toISOString(), action, team: slug, result });
+  /** Repeated all the time, because a gateway that has started anew keeps every event closed. */
+  async function openEvent() {
+    try {
+      await controller.setAccess(event.eventId, EVENT_ACCESS);
+      eventOpen = true;
+    } catch (error) {
+      eventOpen = false;
+      write('open_event', null, codeOf(error));
+    }
+  }
+
+  function write(action: string, team: Team | null, result: string) {
+    log({ time: new Date(now()).toISOString(), action, team: team && team.slug, result });
   }
 
   /** Whether the copy can be used. The controller may report a failure in a good HTTP answer or in an error. */
   async function isReady(action: string, team: Team, work: Promise<string>): Promise<boolean> {
-    const result = await work.catch((error) =>
-      error instanceof ControllerError ? error.code : `unavailable: ${(error as Error).name}`);
+    const result = await work.catch(codeOf);
     write(action, team, result);
     return result === 'ready';
   }
@@ -127,7 +140,7 @@ export function createPlatform(options: PlatformOptions): Server {
       : home(503, { result: 'reset_failed', message: COPY_FAILED });
   }
 
-  return createServer({ requestTimeout: 10_000 }, async (request, response) => {
+  const server = createServer({ requestTimeout: 10_000 }, async (request, response) => {
     let result: Answer;
     try {
       result = await answer(request);
@@ -152,6 +165,18 @@ export function createPlatform(options: PlatformOptions): Server {
       ...result.headers,
     }).end(result.body);
   });
+  let timer: NodeJS.Timeout | undefined;
+  server.on('listening', () => {
+    void openEvent();
+    timer = setInterval(openEvent, OPEN_EVENT_EVERY_MS);
+  });
+  server.on('close', () => clearInterval(timer));
+  return server;
+}
+
+/** Never the message, which could hold more than a code. */
+function codeOf(error: unknown): string {
+  return error instanceof ControllerError ? error.code : `unavailable: ${(error as Error).name}`;
 }
 
 function contentPolicy(formAction: string, more = ''): string {

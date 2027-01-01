@@ -10,8 +10,11 @@ export const DEFAULT_LIMITS = {
   team: { perSecond: 20, burst: 60 } as Rate,
   /** Only while a teammate is active: below the team's, so that one player leaves something for the others. */
   player: { perSecond: 15, burst: 45 } as Rate,
-  /** For each network address. A good pass is always accepted: many players may share one address. */
-  failedEntry: { perSecond: 0.5, burst: 20 } as Rate,
+  /**
+   * For each network address. A good pass is always accepted. High enough for a room of 60 people who share one address
+   * and all fail first; passes cannot be guessed, so that is safe.
+   */
+  failedEntry: { perSecond: 2, burst: 100 } as Rate,
   copyAtOnce: 32,
   playerAtOnce: 12,
   requestBytes: 2 * 1024 * 1024,

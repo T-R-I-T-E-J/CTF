@@ -16,7 +16,8 @@ const MISSING = ['ENOENT', 'ENOTDIR', 'ELOOP'];
 /**
  * Sends a request to the copy whose socket is in the folder, and its answer to the browser. The copy may be hacked, so
  * its answer is trusted in nothing. Throws Refused when there is no usable answer; if the answer had already begun,
- * the browser's connection is closed instead, so that it cannot take a part for the whole.
+ * the browser's connection is closed instead, so that it cannot take a part for the whole. Calls `reached` once the
+ * copy's socket has accepted the connection, which a sleeping copy never does.
  */
 export async function forward(
   request: IncomingMessage,
@@ -24,6 +25,7 @@ export async function forward(
   folder: string,
   sessionEnded: AbortSignal,
   limits: Limits,
+  reached: () => void,
 ): Promise<void> {
   if (Number(request.headers['content-length'] ?? 0) > limits.requestBytes) throw new Refused(413);
   const headers = requestHeaders(request);
@@ -47,6 +49,7 @@ export async function forward(
     const { method, url: path } = request;
     // A new connection each time: whatever else the copy sends can never answer a later request.
     toCopy = httpRequest({ socketPath, method, path, headers, agent: false, maxHeaderSize: MAX_HEADER, signal });
+    toCopy.once('socket', (connection) => connection.once('connect', reached));
     const answered = waitForAnswer(toCopy);
     upload(request, toCopy, limits.requestBytes, progress, () => stop.abort(new Refused(413)));
     const answer = await answered;

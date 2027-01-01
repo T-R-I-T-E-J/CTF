@@ -69,6 +69,8 @@ describe('PassChecker', () => {
     ['a missing claim', () => sign({ claims: { teamId: undefined } })],
     ['a copy ID that is a path', () => sign({ claims: { copyId: '../other' } })],
     ['a copy ID in capitals', () => sign({ claims: { copyId: 'ABCDEF00-0000-4000-8000-000000000001' } })],
+    ['an event ID in capitals', () => sign({ claims: { eventId: 'ABCDEF00-0000-4000-8000-000000000001' } })],
+    ['a user ID in capitals', () => sign({ claims: { userId: 'ABCDEF00-0000-4000-8000-000000000001' } })],
     ['no signature', () => new UnsecuredJWT({ ...player, jti: randomUUID() })
       .setIssuer('platform').setAudience('gateway').setIssuedAt(seconds).setExpirationTime(seconds + 60).encode()],
     ['a symmetric signature made with the public key', async () =>
@@ -138,6 +140,18 @@ describe('Sessions', () => {
     expect([old, secondBrowser].map((id) => sessions.find(id))).toEqual([undefined, undefined]);
     expect(sessions.find(moved)).toBeDefined();
     expect(sessions.find(teammate)).toBeDefined();
+  });
+
+  it('removes the sessions that match, tells their requests and counts them', () => {
+    const sessions = new Sessions();
+    const others = { eventId: randomUUID() };
+    const ids = [player, player, makePlayer(), makePlayer(others)].map((from) => sessions.create(from));
+    const signals = ids.map((id) => sessions.find(id)!.ended);
+    expect(sessions.removeWhere((session) => session.eventId === others.eventId)).toBe(1);
+    expect(sessions.removeWhere((session) => session.userId === player.userId)).toBe(2);
+    expect(sessions.removeWhere((session) => session.userId === player.userId)).toBe(0);
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, true, false, true]);
+    expect(ids.map((id) => sessions.find(id) !== undefined)).toEqual([false, false, true, false]);
   });
 
   it('keeps a limited number for each player and in all, dropping the oldest', () => {

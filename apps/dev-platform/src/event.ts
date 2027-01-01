@@ -1,9 +1,11 @@
 // THROWAWAY: replaced by apps/platform in Phase 1
 import { createHash, createHmac } from 'node:crypto';
-import type { ChallengeCode, CopySettings } from '@nexus/contracts';
+import type { ChallengeCode, CopySettings, EventAccess } from '@nexus/contracts';
 import { deriveEventKey, makeFlag, ratingToPoints } from '@nexus/core';
 
 export const DEV_EVENT_ID = '6c0c7f3e-52a4-4b0e-8d0e-3f0f5a1b9c27';
+/** The game is always open. */
+export const EVENT_ACCESS: EventAccess = { open: true, alwaysTeams: [], maxCopies: 30, idleSleepMinutes: 30 };
 const IMAGE = 'nexus-target:dev';
 const FLAG_VERSION = 1;
 
@@ -17,6 +19,7 @@ export interface Team {
   copyId: string;
 }
 
+// Titles and ratings as in targets/nexus/manifest.yaml.
 export const CHALLENGES = [
   {
     code: 'C02',
@@ -56,13 +59,15 @@ export function makeEvent(eventId: string, flagMasterKey: Buffer) {
   function settingsFor({ copyId, teamId }: Team): CopySettings {
     const flags: Record<ChallengeCode, string> = {};
     const switches: CopySettings['switches'] = {};
+    const flagVersions: CopySettings['flagVersions'] = {};
     for (const { code } of CHALLENGES) {
       switches[code] = 'vulnerable';
       flags[code] = makeFlag(eventKey, { eventId, teamId, code, version: FLAG_VERSION });
+      flagVersions[code] = FLAG_VERSION;
     }
     // From the key, so that nobody can work out another team's data.
     const seed = createHmac('sha256', eventKey).update(JSON.stringify(['seed', teamId])).digest('hex');
-    return { copyId, eventId, teamId, image: IMAGE, switches, seed, flags };
+    return { copyId, eventId, teamId, image: IMAGE, switches, seed, flags, flagVersions };
   }
 
   return { eventId, teams: makeTeams(eventId), challenges: CHALLENGES, settingsFor };

@@ -27,6 +27,19 @@ describe('KeyedQueue', () => {
     await queue.run('b', async () => resolve());
     await waiting;
   });
+
+  it('counts the tasks of a key that run or wait', async () => {
+    const queue = new KeyedQueue();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const first = queue.run('a', () => promise);
+    const second = queue.run('a', () => Promise.reject(new Error('second')));
+    expect([queue.count('a'), queue.count('b')]).toEqual([2, 0]);
+    resolve();
+    await first;
+    expect(queue.count('a')).toBe(1);
+    await expect(second).rejects.toThrow('second');
+    expect(queue.count('a')).toBe(0);
+  });
 });
 
 describe('Slots', () => {

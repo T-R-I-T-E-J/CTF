@@ -4,7 +4,7 @@ A training platform for learning web security. Every team attacks its own privat
 
 **This is the public part of the project.** The website that players attack, the solutions and the isolation tests are kept private, because students will play these challenges. So this repository cannot run a game by itself: `./dev up` needs the private folder `targets/nexus`.
 
-This is an early version (Phase 0).
+This is an early version: the platform parts from the first two phases.
 
 ## What is here
 

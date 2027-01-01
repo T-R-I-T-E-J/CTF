@@ -17,6 +17,7 @@ export function makeSettings(changes: Partial<CopySettings> = {}): CopySettings 
     switches: { C02: 'vulnerable', C05: 'vulnerable', C09: 'vulnerable' },
     seed: 'seed-for-tests',
     flags: FLAGS,
+    flagVersions: Object.fromEntries(Object.keys(changes.flags ?? FLAGS).map((code) => [code, 1])),
     ...changes,
   };
 }

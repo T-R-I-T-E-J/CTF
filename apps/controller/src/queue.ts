@@ -1,11 +1,26 @@
 /** Runs tasks with the same key one after another. Tasks with different keys run in parallel. */
 export class KeyedQueue {
   #last = new Map<string, Promise<void>>();
+  #counts = new Map<string, number>();
+
+  /** How many tasks with this key run or wait. */
+  count(key: string): number {
+    return this.#counts.get(key) ?? 0;
+  }
+
+  /** The keys whose tasks run or wait. */
+  keys(): IterableIterator<string> {
+    return this.#counts.keys();
+  }
 
   run<T>(key: string, task: () => Promise<T>): Promise<T> {
+    this.#counts.set(key, this.count(key) + 1);
     const result = (this.#last.get(key) ?? Promise.resolve()).then(task);
     const forget = () => {
-      if (this.#last.get(key) === settled) this.#last.delete(key);
+      this.#counts.set(key, this.count(key) - 1);
+      if (this.#last.get(key) !== settled) return;
+      this.#last.delete(key);
+      this.#counts.delete(key);
     };
     const settled: Promise<void> = result.then(forget, forget);
     this.#last.set(key, settled);

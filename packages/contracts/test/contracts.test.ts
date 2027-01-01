@@ -19,6 +19,7 @@ const valid = {
   switches: { C02: 'vulnerable', C05: 'vulnerable', C09: 'fixed' },
   seed: 'seed-1',
   flags: { C02: goodFlag, C05: goodFlag },
+  flagVersions: { C02: 1, C05: 3 },
 };
 
 describe('copySettingsSchema', () => {
@@ -38,6 +39,18 @@ describe('copySettingsSchema', () => {
     ['vulnerable challenge without a flag', { ...valid, switches: { C05: 'vulnerable' }, flags: {} }],
     ['extra field', { ...valid, admin: true }],
   ])('rejects %s', (_name, value) => expect(copySettingsSchema.safeParse(value).success).toBe(false));
+
+  it.each([
+    ['a missing version', { C02: 1 }, 'C05', 'flag needs a version'],
+    ['a version without a flag', { C02: 1, C05: 1, C09: 1 }, 'C09', 'version without a flag'],
+  ])('needs one version for each flag, and names %s', (_name, flagVersions, code, message) => {
+    const { error } = copySettingsSchema.safeParse({ ...valid, flagVersions });
+    expect(error?.issues).toEqual([expect.objectContaining({ path: ['flagVersions', code], message })]);
+  });
+
+  it.each([0, -1, 1.5, '1'])('refuses %j as a flag version', (version) =>
+    expect(copySettingsSchema.safeParse({ ...valid, flagVersions: { C02: version, C05: 1 } }).success).toBe(false),
+  );
 });
 
 describe('entryPassSchema', () => {
@@ -57,18 +70,20 @@ describe('entryPassSchema', () => {
 });
 
 describe('copyStatusSchema', () => {
-  const status = { copyId: id(1), state: 'ready', lastActiveAt: '2026-12-29T10:00:00.000Z' };
+  const status = { copyId: id(1), state: 'ready', lastActiveAt: '2026-12-29T10:00:00.000Z', memoryBytes: 1024 };
 
-  it('accepts a status with and without a last activity time', () => {
+  it('accepts a status with and without a last activity time and a memory use', () => {
     expect(copyStatusSchema.safeParse(status).success).toBe(true);
-    expect(copyStatusSchema.safeParse({ ...status, lastActiveAt: null }).success).toBe(true);
+    expect(copyStatusSchema.safeParse({ ...status, lastActiveAt: null, memoryBytes: null }).success).toBe(true);
   });
 
   it.each([
     ['copyId that is not a UUID', { ...status, copyId: 'one' }],
     ['unknown state', { ...status, state: 'running' }],
     ['a time that is not a timestamp', { ...status, lastActiveAt: 'yesterday' }],
-    ['a missing last activity time', { copyId: id(1), state: 'ready' }],
+    ['a missing last activity time', { copyId: id(1), state: 'ready', memoryBytes: null }],
+    ['a missing memory use', { copyId: id(1), state: 'ready', lastActiveAt: null }],
+    ['a memory use below zero', { ...status, memoryBytes: -1 }],
     ['an extra field', { ...status, admin: true }],
   ])('rejects %s', (_name, value) => expect(copyStatusSchema.safeParse(value).success).toBe(false));
 });
